@@ -3,6 +3,7 @@ import { uploadProductMedia } from './lib/storage';
 import { getSupabaseClient } from './lib/supabase';
 import { fallbackCatalog } from './lib/catalog';
 import type { CatalogData, Category, Product, ProductMedia, ProductVariant, StoreProfile } from './types';
+import imageCompression from 'browser-image-compression';
 
 type EditorMode = 'preview' | 'products' | 'categories' | 'appearance' | 'store';
 
@@ -153,7 +154,7 @@ export default function App() {
 
         setData(catalog);
         setStoreForm(catalog.store ?? fallbackCatalog.store!);
-        setProductForm(emptyProduct(catalog.store?.id ?? fallbackCatalog.store!.id, catalog.categories[0]?.id ?? null));
+        // setProductForm(emptyProduct(catalog.store?.id ?? fallbackCatalog.store!.id, catalog.categories[0]?.id ?? null));
       } finally {
         if (mounted) {
           setSessionReady(true);
@@ -297,21 +298,95 @@ export default function App() {
   async function handleUploadFile(file: File) {
     if (!supabase) return;
 
-    const productId = productForm.id ?? (await saveProduct(true));
-    if (!productId) return;
+    // 1.  CORRECCIÓN CLAVE: Si el id está vacío o no existe, guardamos primero el producto
+    const productId = productForm.id.trim() !== '' 
+      ? productForm.id 
+      : await saveProduct(true);
 
-    const url = await uploadProductMedia(file, productId);
-    if (url) {
-      setProductForm((current) => ({
-        ...current,
-        id: productId,
-        image_url: url,
-        product_media: [
-          ...(current.product_media ?? []),
-          { id: `local-${Date.now()}`, product_id: productId, url, alt_text: null, sort_order: 0 }
-        ]
-      }));
-      await refreshCatalog();
+    if (!productId) {
+      console.error("No se pudo obtener o crear un ID de producto válido.");
+      return;
+    }
+    const oldImageUrl = productForm.image_url;
+    if (oldImageUrl?.includes(supabase.storage.from('product-media').getPublicUrl('').data.publicUrl)) {
+      // Extraemos la ruta relativa del archivo viejo dentro del bucket
+      const oldPath = getStoragePathFromUrl(oldImageUrl, 'product-media');
+      
+      if (oldPath) {
+        console.log(`Intentando borrar archivo viejo del bucket: ${oldPath}`);
+        const { error: deleteStorageError } = await supabase.storage
+          .from('product-media')
+          .remove([oldPath]);
+
+        if (deleteStorageError) {
+          console.error("No se pudo borrar el archivo anterior del storage:", deleteStorageError.message);
+        } else {
+          console.log("Archivo anterior borrado con éxito del Storage.");
+        }
+      }
+    }
+    const opcionesCompresion = {
+      maxSizeMB: 1,            // Tamaño máximo aproximado (1 MB es ideal para excelente calidad, puedes bajarlo a 0.5 si quieres que pese menos)
+      maxWidthOrHeight: 1080,  // Redimensiona la imagen a un máximo de 1080px (suficiente para pantallas web y móviles)
+      useWebWorker: true,      // Utiliza hilos de procesamiento en segundo plano para no congelar la pantalla
+    };
+    try {
+      console.log(`Tamaño original del archivo: ${(file.size / 1024 / 1024).toFixed(2)} MB`);
+    
+      const archivoComprimido = await imageCompression(file, opcionesCompresion);
+      
+      console.log(`Tamaño después de comprimir: ${(archivoComprimido.size / 1024 / 1024).toFixed(2)} MB`);
+      // 2. Subimos el archivo físico al Storage de Supabase
+      const url = await uploadProductMedia(archivoComprimido, productId);
+      
+      if (url) {
+        await supabase
+          .from('product_media')
+          .delete()
+          .eq('product_id', productId);
+        // 3. Insertamos la relación en la tabla 'product_media' para que persista
+        const { error: mediaError } = await supabase
+          .from('product_media')
+          .insert({
+            product_id: productId,
+            url: url,
+            alt_text: productForm.name || null,
+            sort_order: 1
+            // (productForm.product_media?.length ?? 0) + 1 // TAMAÑO EN BUCKET MÁS 1
+          });
+
+        if (mediaError) {
+          console.error("Error al guardar en product_media:", mediaError.message);
+        }
+
+        // 4. Actualizamos también la propiedad 'image_url' en la tabla de productos
+        const { error: productError } = await supabase
+          .from('products')
+          .update({ image_url: url })
+          .eq('id', productId);
+
+        if (productError) {
+          console.error("Error al actualizar image_url en products:", productError.message);
+        }
+
+        // 5. Actualizamos el estado local de React para mantener la interfaz sincronizada
+        setProductForm((current) => ({
+          ...current,
+          id: productId,
+          image_url: url,
+          product_media: [
+            ...(current.product_media ?? []),
+            { id: `local-${Date.now()}`, product_id: productId, url, alt_text: null, sort_order: 0 }
+          ]
+        }));
+
+        // 6. Recargamos todo el catálogo desde Supabase para verificar que se guardó correctamente
+        await refreshCatalog();
+      } else {
+        console.error("El Storage de Supabase no retornó una URL válida.");
+      }
+    } catch (error) {
+      console.error("Error durante el proceso de subida:", error);
     }
   }
 
@@ -332,7 +407,19 @@ export default function App() {
     await supabase.from('products').delete().eq('id', productId);
     await refreshCatalog();
   }
-
+  function getStoragePathFromUrl(url: string, bucketName: string = 'product-media'): string | null {
+    try {
+      // Buscamos dónde empieza el nombre del bucket en la URL para cortar el string desde ahí
+      const searchString = `/${bucketName}/`;
+      const index = url.indexOf(searchString);
+      if (index === -1) return null;
+      
+      // Retornamos todo lo que está después de '/product-media/'
+      return decodeURIComponent(url.substring(index + searchString.length));
+    } catch {
+      return null;
+    }
+  }
   async function saveStore() {
     if (!supabase) {
       return;
